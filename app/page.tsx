@@ -1,11 +1,22 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import Link from 'next/link';
 import ProjectCarousel from '@/components/ProjectCarousel';
 import Stats from '@/components/Stats';
 
 export default function HomePage() {
+  const ticket = useRef<Promise<{token: string; started: number} | null> | null>(null);
+  const prepare = () => {
+    if (!ticket.current) {
+      ticket.current = fetch('/api/contact', { cache: 'no-store' })
+        .then(async res => {
+          if (!res.ok) throw new Error();
+          const { token } = await res.json();
+          return { token, started: Date.now() };
+        }).catch(() => null);
+    }
+  };
   const [loading, setLoading] = useState(false);
   const [formData, setFormData] = useState({
     name: '',
@@ -18,13 +29,25 @@ export default function HomePage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
+    const fields = new FormData(e.currentTarget as HTMLFormElement);
     setLoading(true);
-
     try {
+      prepare();
+      let proof = await ticket.current;
+      if (!proof || Date.now() - proof.started > 3500000) {
+        ticket.current = null;
+        prepare();
+        proof = await ticket.current;
+      }
+      if (!proof) throw new Error();
+      const { token, started } = proof;
+      const wait = 2100 - (Date.now() - started);
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
       const res = await fetch('/api/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({ ...formData, website: fields.get('website'), token }),
       });
 
       if (res.ok) {
@@ -38,11 +61,14 @@ export default function HomePage() {
           message: '' 
         });
       } else {
-        alert('Bir hata oluştu, lütfen tekrar deneyin.');
+        const result = await res.json().catch(() => null);
+        alert(res.status === 429 ? 'Çok fazla talep gönderdiniz. 10 dakika sonra tekrar deneyin.'
+          : result?.error || 'Form gönderilemedi. Lütfen tekrar deneyin.');
       }
     } catch (error) {
       alert('Bağlantı hatası.');
     } finally {
+      ticket.current = null;
       setLoading(false);
     }
   };
@@ -135,7 +161,7 @@ export default function HomePage() {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-16 items-center">
             <div className="space-y-8 text-white"><h2 className="text-4xl lg:text-5xl font-bold tracking-tight">Altyapınızı Ölçeklendirmeye Hazır mısınız?</h2><p className="text-gray-400 text-lg">Next.js mimarisiyle performans odaklı sistemler kuruyor ve dijital vitrininizi geleceğe hazırlıyoruz.</p></div>
             <div className="bg-slate-900/60 backdrop-blur-md border border-slate-800 p-8 rounded-2xl shadow-2xl">
-              <form onSubmit={handleSubmit} className="space-y-5">
+              <form onFocus={prepare} onSubmit={handleSubmit} className="space-y-5">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                   <input type="text" required placeholder="Adınız" className="w-full bg-slate-800/80 border border-slate-700 text-white p-4 rounded-xl" value={formData.name} onChange={(e) => setFormData({...formData, name: e.target.value})} />
                   <input type="text" placeholder="Firma Adı" className="w-full bg-slate-800/80 border border-slate-700 text-white p-4 rounded-xl" value={formData.company} onChange={(e) => setFormData({...formData, company: e.target.value})} />
@@ -143,6 +169,9 @@ export default function HomePage() {
                 <input type="tel" required placeholder="Telefon" className="w-full bg-slate-800/80 border border-slate-700 text-white p-4 rounded-xl" value={formData.phone} onChange={(e) => setFormData({...formData, phone: e.target.value})} />
                 <input type="email" required placeholder="E-Posta" className="w-full bg-slate-800/80 border border-slate-700 text-white p-4 rounded-xl" value={formData.email} onChange={(e) => setFormData({...formData, email: e.target.value})} />
                 <textarea rows={4} required placeholder="Mesajınız..." className="w-full bg-slate-800/80 border border-slate-700 text-white p-4 rounded-xl" value={formData.message} onChange={(e) => setFormData({...formData, message: e.target.value})}></textarea>
+                <div aria-hidden="true" className="absolute -left-[10000px] h-px w-px overflow-hidden">
+                  <label>Web sitesi (boş bırakın)<input name="website" type="text" tabIndex={-1} autoComplete="off" /></label>
+                </div>
                 <button type="submit" disabled={loading} className="w-full bg-gradient-to-r from-[#933c81] to-[#df6e32] text-white font-bold py-4 rounded-xl">{loading ? 'Gönderiliyor...' : 'Talebi Gönder'}</button>
               </form>
             </div>

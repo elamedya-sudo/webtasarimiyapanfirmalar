@@ -1,21 +1,121 @@
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
+
+const services = new Set([
+  'Next.js & Headless Web Geliştirme',
+  'Kurumsal Dijital Kimlik Tasarımı',
+  'SEO & GEO Mühendisliği',
+  'Google Ads & Dijital Pazarlama',
+  'E-Ticaret & Özel Dönüşüm Çözümleri',
+  'Özel SaaS & CRM Yazılımları',
+]);
+
+const hosts = new Set(['www.webtasarimiyapanfirmalar.com', 'webtasarimiyapanfirmalar.com']);
+const fail = (status: number, error: string) =>
+  NextResponse.json({ success: false, error }, { status });
+
+function escapeHtml(text: string) {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+}
+
+const windowMs = 600_000;
+const lifetime = 3600_000;
+const attempts = new Map<string, number[]>();
+const used = new Map<string, number>();
+let cleanup = 0;
+
+function signature(value: string) {
+  const key = process.env.CONTACT_SIGNING_SECRET || process.env.RESEND_API_KEY;
+  if (!key) throw new Error('Missing server configuration');
+  return createHmac('sha256', key).update('contact-v1:' + value).digest('hex');
+}
+
+function client(request: Request) {
+  const ip = request.headers.get('x-real-ip') || request.headers.get('x-forwarded-for')?.split(',')[0];
+  return signature('ip:' + (ip?.trim() || 'local'));
+}
+
+export function GET(request: Request) {
+  const value = Date.now() + '.' + randomUUID();
+  const token = value + '.' + signature(value + ':' + client(request));
+  return NextResponse.json({ token }, { headers: { 'Cache-Control': 'private, no-store' } });
+}
+
+function accept(token: unknown, ip: string) {
+  if (typeof token !== 'string' || !/^\d{13}\.[a-f0-9-]{36}\.[a-f0-9]{64}$/.test(token)) return false;
+  const [time, nonce, mac] = token.split('.');
+  const now = Date.now();
+  const age = now - Number(time);
+  if (age < 1800 || age > lifetime || !mac) return false;
+  const expected = signature(time + '.' + nonce + ':' + ip);
+  if (!timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) return false;
+
+  // Local to this function instance. Resend also deduplicates by nonce across instances.
+  if (now >= cleanup) {
+    for (const [key, expiry] of used) if (expiry <= now) used.delete(key);
+    for (const [key, times] of attempts) if (times[times.length - 1] <= now - windowMs) attempts.delete(key);
+    cleanup = now + 60_000;
+  }
+  if (used.has(nonce)) return false;
+  const times = (attempts.get(ip) || []).filter(t => t > now - windowMs);
+  if (times.length >= 3 || used.size >= 50000) return 'limited';
+  attempts.set(ip, [...times, now]);
+  used.set(nonce, Number(time) + lifetime);
+  return nonce;
+}
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const { name, company, phone, email, service, message } = body;
+    const host = new URL(request.url).hostname;
+    const source = new URL(request.url);
+    if ((process.env.VERCEL_ENV === 'production' && !hosts.has(host)) ||
+        request.headers.get('origin') !== source.origin)
+      return fail(403, 'Lütfen formu sitemizden gönderin.');
+    if (request.headers.get('content-type')?.split(';')[0].trim() !== 'application/json')
+      return fail(415, 'Geçersiz form biçimi.');
+    if (Number(request.headers.get('content-length')) > 24576)
+      return fail(413, 'Mesajınız çok uzun.');
+    const raw = await request.text();
+    if (raw.length > 24576) return fail(413, 'Mesajınız çok uzun.');
+    let body;
+    try { body = JSON.parse(raw); } catch { return fail(400, 'Geçersiz form.'); }
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      return fail(400, 'Geçersiz form.');
+    if (body.website !== '') return fail(400, 'Formu yenileyip tekrar deneyin.');
+    const keys = ['name', 'company', 'phone', 'email', 'service', 'message'];
+    if (keys.some(k => typeof body[k] !== 'string' || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body[k]) ||
+        (k !== 'message' && /[\r\n]/.test(body[k]))))
+      return fail(400, 'Lütfen form alanlarını kontrol edin.');
+    const fields = keys.map((k): string => body[k].trim());
+    const [person, firm, tel, email, selected, note] = fields;
+    if (!/\p{L}/u.test(person) || person.length > 100 || firm.length > 150 ||
+        /https?:\/\/|www\.|@|[<>]/i.test(person + ' ' + firm) || !services.has(selected))
+      return fail(400, 'Ad, firma ve hizmet alanlarını kontrol edin.');
+    if (!/^\+?[\d ().-]{7,32}$/.test(tel) || !/^\d{7,15}$/.test(tel.replace(/\D/g, '')))
+      return fail(400, 'Telefon numaranızı kontrol edin.');
+    if (email.length > 254 || !/^[a-z0-9_+.'%-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email))
+      return fail(400, 'E-posta adresinizi kontrol edin.');
+    if (!note || note.length > 4000 || (note.match(/https?:\/\//gi)?.length ?? 0) > 3)
+      return fail(400, 'Mesajınız 1–4000 karakter ve en fazla 3 bağlantı içerebilir.');
+    const nonce = accept(body.token, client(request));
+    if (nonce === 'limited') return fail(429, 'Lütfen 10 dakika sonra tekrar deneyin.');
+    if (!nonce)
+      return fail(403, 'Güvenlik kontrolünü yenileyip tekrar deneyin.');
+    const [name, company, phone, , service, message] = fields.map(escapeHtml);
 
     // 1. SİZE GELECEK OLA BİLDİRİM MAİLİ (Admin Bildirimi)
     const adminRes = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
+        'Idempotency-Key': 'contact-admin-' + nonce,
         'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
         from: 'Ela Teknoloji Web Talep <info@webtasarimiyapanfirmalar.com>',
         to: 'elamedya@gmail.com',
-        subject: `🔥 Yeni Proje Talebi: ${company} - ${name}`,
+        subject: `🔥 Yeni Proje Talebi: ${firm} - ${person}`,
         html: `
           <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; border: 1px solid #ddd; padding: 20px; border-radius: 10px;">
             <h2 style="color: #933c81;">Yeni Bir Mühendislik Talebi Geldi!</h2>
@@ -25,7 +125,7 @@ export async function POST(request: Request) {
               <li><strong>Müşteri Adı:</strong> ${name}</li>
               <li><strong>Firma Adı:</strong> ${company}</li>
               <li><strong>Telefon:</strong> ${phone}</li>
-              <li><strong>E-Posta:</strong> ${email}</li>
+              <li><strong>E-Posta:</strong> ${escapeHtml(email)}</li>
               <li><strong>İlgilendiği Hizmet:</strong> ${service}</li>
             </ul>
             <div style="background-color: #f9f9f9; padding: 15px; border-left: 4px solid #df6e32; margin-top: 20px;">
@@ -45,6 +145,7 @@ export async function POST(request: Request) {
     const customerRes = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
+        'Idempotency-Key': 'contact-reply-' + nonce,
         'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
         'Content-Type': 'application/json'
       },
