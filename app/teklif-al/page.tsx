@@ -1,11 +1,22 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useRef, useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 
 export default function TeklifAlPage() {
   const router = useRouter();
   const [isSubmitted, setIsSubmitted] = useState(false);
+  const ticket = useRef<Promise<{token: string; started: number} | null> | null>(null);
+  const prepare = () => {
+    if (!ticket.current) {
+      ticket.current = fetch('/api/contact', { cache: 'no-store' })
+        .then(async res => {
+          if (!res.ok) throw new Error();
+          const { token } = await res.json();
+          return { token, started: Date.now() };
+        }).catch(() => null);
+    }
+  };
   const [loading, setLoading] = useState(false);
   const [countdown, setCountdown] = useState(3);
 
@@ -29,24 +40,39 @@ export default function TeklifAlPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    loading || setLoading(true);
-
+    if (loading) return;
+    const fields = new FormData(e.currentTarget as HTMLFormElement);
+    setLoading(true);
     try {
+      prepare();
+      let proof = await ticket.current;
+      if (!proof || Date.now() - proof.started > 3500000) {
+        ticket.current = null;
+        prepare();
+        proof = await ticket.current;
+      }
+      if (!proof) throw new Error();
+      const { token, started } = proof;
+      const wait = 2100 - (Date.now() - started);
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
       const res = await fetch('/api/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({ ...formData, website: fields.get('website'), token }),
       });
 
       if (res.ok) {
         setIsSubmitted(true);
       } else {
-        alert('Sistemsel bir sorun oluştu, lütfen tekrar deneyin.');
+        const result = await res.json().catch(() => null);
+        alert(res.status === 429 ? 'Çok fazla talep gönderdiniz. 10 dakika sonra tekrar deneyin.'
+          : result?.error || 'Form gönderilemedi. Lütfen tekrar deneyin.');
       }
     } catch (error) {
       console.error(error);
       alert('Bağlantı hatası yaşandı.');
     } finally {
+      ticket.current = null;
       setLoading(false);
     }
   };
@@ -91,7 +117,7 @@ export default function TeklifAlPage() {
         </div>
 
         {/* Sağ Form Alanı */}
-        <form onSubmit={handleSubmit} className="md:col-span-7 p-10 space-y-6">
+        <form onFocus={prepare} onSubmit={handleSubmit} className="md:col-span-7 p-10 space-y-6">
           <h2 className="text-xl font-bold text-gray-800 mb-4">Proje Talep Formu</h2>
           
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -137,6 +163,9 @@ export default function TeklifAlPage() {
             <textarea rows={4} required className="w-full px-4 py-2.5 border rounded-lg text-sm focus:outline-none focus:border-[#933c81]" value={formData.message} onChange={(e) => setFormData({...formData, message: e.target.value})} />
           </div>
 
+          <div aria-hidden="true" className="absolute -left-[10000px] h-px w-px overflow-hidden">
+            <label>Web sitesi (boş bırakın)<input name="website" type="text" tabIndex={-1} autoComplete="off" /></label>
+          </div>
           <button type="submit" disabled={loading} className="w-full bg-[#933c81] text-white py-3 rounded-lg font-medium hover:bg-opacity-95 transition-all text-sm shadow-md">
             {loading ? 'Gönderiliyor...' : 'Talebi Güvenle Gönder'}
           </button>
